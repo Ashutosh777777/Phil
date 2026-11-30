@@ -16,6 +16,12 @@ DEFAULT_TOPIC = "Does suffering make you stronger—or destroy you?"
 PUBLISH_TIME = os.getenv("PUBLISH_TIME", "18:00")        # 24h HH:MM
 PUBLISH_TZ = os.getenv("PUBLISH_TZ", "Asia/Kolkata")     # IANA timezone name
 
+# Output format: "vertical" (1080x1920, YouTube Shorts / Instagram Reels / TikTok)
+# or "landscape" (1920x1080, regular YouTube). Override in .env: VIDEO_FORMAT=landscape
+VIDEO_FORMAT = os.getenv("VIDEO_FORMAT", "vertical").lower()
+# Size requested from SDXL for the background (SDXL's native portrait/landscape buckets)
+IMAGE_SIZE = {"vertical": (768, 1344), "landscape": (1344, 768)}[VIDEO_FORMAT]
+
 AUTHORS = {
     "kafka": {
         "pdf_dir": "data/author_a",

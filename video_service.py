@@ -484,20 +484,41 @@ import subprocess
 import json
 import os
 from pathlib import Path
-import stable_whisper
+from config import VIDEO_FORMAT
 
 VIDEO_DIR = Path("video_output")
 FRAMES_DIR = Path("video_output/frames")
 VIDEO_DIR.mkdir(exist_ok=True)
 FRAMES_DIR.mkdir(exist_ok=True)
 
-W, H = 1920, 1080
+# ── Output format ─────────────────────────────────────────────────────────────
+# Set VIDEO_FORMAT in config.py / .env. Safe zones matter for Shorts/Reels: their UI
+# (title, buttons, progress bar) covers the top ~8%, right ~12% and bottom ~20%.
+PROFILES = {
+    "landscape": dict(
+        w=1920, h=1080,
+        name_font=30, name_y=1080 - 100, name_margin=120,
+        caption_font=44, caption_center_y=1080 - 45, caption_full_bar=True,
+        words_per_caption=6,
+    ),
+    "vertical": dict(
+        w=1080, h=1920,
+        name_font=44, name_y=270, name_margin=60,
+        caption_font=72, caption_center_y=1250, caption_full_bar=False,
+        words_per_caption=4,
+    ),
+}
+if VIDEO_FORMAT not in PROFILES:
+    raise ValueError(f"VIDEO_FORMAT must be one of {list(PROFILES)}, got {VIDEO_FORMAT!r}")
+P = PROFILES[VIDEO_FORMAT]
+W, H = P["w"], P["h"]
 
 _model = None
 
 def get_model(model_size="base"):
     global _model
     if _model is None:
+        import stable_whisper
         print(f"Loading Whisper model ({model_size})...")
         _model = stable_whisper.load_model(model_size)
         print("Model loaded.")
@@ -516,10 +537,41 @@ def draw_name_labels(draw, font_bold, active_speaker, author_a, author_b):
     name_b = "Friedrich Nietzsche"
     alpha_a = 255 if active_speaker.lower() == author_a.lower() else 140
     alpha_b = 255 if active_speaker.lower() == author_b.lower() else 140
-    draw.text((120, H - 100), name_a, fill=(255, 220, 150, alpha_a), font=font_bold)
+    m, y = P["name_margin"], P["name_y"]
+    outline = (0, 0, 0, 200)
+    draw.text((m, y), name_a, fill=(255, 220, 150, alpha_a), font=font_bold,
+              stroke_width=2, stroke_fill=outline)
     bbox = draw.textbbox((0, 0), name_b, font=font_bold)
     tw = bbox[2] - bbox[0]
-    draw.text((W - tw - 120, H - 100), name_b, fill=(255, 220, 150, alpha_b), font=font_bold)
+    draw.text((W - tw - m, y), name_b, fill=(255, 220, 150, alpha_b), font=font_bold,
+              stroke_width=2, stroke_fill=outline)
+
+def fit_background(img):
+    """Fit any background image to W x H without squashing it.
+
+    Close to the target aspect ratio -> centre-crop to fill.
+    Very different (e.g. a square image for a 9:16 video) -> sharp copy fitted to the
+    width over a blurred, darkened copy of itself, so both philosophers stay in frame.
+    """
+    from PIL import ImageFilter
+    target = W / H
+    ratio = img.width / img.height
+
+    def cover(im):
+        s = max(W / im.width, H / im.height)
+        nw, nh = round(im.width * s), round(im.height * s)
+        im = im.resize((nw, nh), Image.LANCZOS)
+        l, t = (nw - W) // 2, (nh - H) // 2
+        return im.crop((l, t, l + W, t + H))
+
+    if abs(ratio - target) / target < 0.15:
+        return cover(img)
+
+    canvas = ImageEnhance.Brightness(cover(img).filter(ImageFilter.GaussianBlur(40))).enhance(0.55)
+    s = min(W / img.width, H / img.height)
+    fg = img.resize((round(img.width * s), round(img.height * s)), Image.LANCZOS)
+    canvas.paste(fg, ((W - fg.width) // 2, (H - fg.height) // 2))
+    return canvas
 
 def apply_speaker_highlight(img, active_speaker, author_a):
     left_half = img.crop((0, 0, W // 2, H))
@@ -535,23 +587,38 @@ def apply_speaker_highlight(img, active_speaker, author_a):
     result.paste(right_half, (W // 2, 0))
     return result
 
+def wrap_pixels(draw, text, font, max_w):
+    lines, cur = [], ""
+    for word in text.split():
+        trial = f"{cur} {word}".strip()
+        if cur and draw.textbbox((0, 0), trial, font=font)[2] > max_w:
+            lines.append(cur)
+            cur = word
+        else:
+            cur = trial
+    if cur:
+        lines.append(cur)
+    return lines
+
 def draw_caption_bar(draw, caption_text, font_caption):
-    """Burn caption text into the bottom center of the frame."""
+    """Burn caption text (wrapped, centred) into the frame at the profile's caption position."""
     if not caption_text:
         return
-    bar_h = 70
-    bar_y = H - bar_h - 10
-    # Semi-transparent black bar
-    draw.rectangle([0, bar_y, W, bar_y + bar_h], fill=(0, 0, 0, 160))
-    bbox = draw.textbbox((0, 0), caption_text, font=font_caption)
-    tw = bbox[2] - bbox[0]
-    th = bbox[3] - bbox[1]
-    tx = (W - tw) // 2
-    ty = bar_y + (bar_h - th) // 2
-    # Outline for readability
-    for dx, dy in [(-2,0),(2,0),(0,-2),(0,2)]:
-        draw.text((tx + dx, ty + dy), caption_text, fill=(0, 0, 0, 255), font=font_caption)
-    draw.text((tx, ty), caption_text, fill=(255, 255, 255, 255), font=font_caption)
+    margin = 60
+    lines = wrap_pixels(draw, caption_text, font_caption, W - 2 * margin)
+    line_h = int(font_caption.size * 1.25)
+    block_h = line_h * len(lines)
+    top = P["caption_center_y"] - block_h // 2
+    if P["caption_full_bar"]:
+        # Landscape: full-width translucent bar
+        pad = 12
+        draw.rectangle([0, top - pad, W, top + block_h + pad], fill=(0, 0, 0, 160))
+    for i, line in enumerate(lines):
+        tw = draw.textbbox((0, 0), line, font=font_caption)[2]
+        tx = (W - tw) // 2
+        ty = top + i * line_h
+        draw.text((tx, ty), line, fill=(255, 255, 255, 255), font=font_caption,
+                  stroke_width=4, stroke_fill=(0, 0, 0, 255))
 
 def generate_base_frame(speaker, author_a, author_b, bg_img, font_bold):
     """Generate the base frame (highlight + names only, no speech bubbles)."""
@@ -609,9 +676,11 @@ def compose_video(
     script_path="output_script.json",
     audio_dir="audio_output",
     output_path="video_output/debate.mp4",
-    words_per_caption=6,
+    words_per_caption=None,
     model_size="base"
 ):
+    if words_per_caption is None:
+        words_per_caption = P["words_per_caption"]
     with open(script_path) as f:
         data = json.load(f)
 
@@ -621,12 +690,11 @@ def compose_video(
 
     model = get_model(model_size)
 
-    bg = Image.open(get_background()).convert("RGB")
-    bg = bg.resize((W, H), Image.LANCZOS)
+    bg = fit_background(Image.open(get_background()).convert("RGB"))
 
     try:
-        font_bold = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 30)
-        font_caption = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 44)
+        font_bold = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", P["name_font"])
+        font_caption = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", P["caption_font"])
     except:
         font_bold = ImageFont.load_default()
         font_caption = font_bold
@@ -724,6 +792,8 @@ def compose_video(
         "-c:v", "libx264", "-crf", "18",
         "-c:a", "aac", "-b:a", "192k",
         "-pix_fmt", "yuv420p",
+        "-vf", f"scale={W}:{H},fps=30",
+        "-movflags", "+faststart",
         "-shortest",
         output_path
     ]
