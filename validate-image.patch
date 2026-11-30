@@ -1,0 +1,31 @@
+diff --git a/run_pipeline.py b/run_pipeline.py
+index 034556b..6c24315 100644
+--- a/run_pipeline.py
++++ b/run_pipeline.py
+@@ -57,14 +57,18 @@ def generate_image():
+         "moody lighting, dark academic study background, oil painting style, "
+         "highly detailed, expressive faces"
+     )
+-    response = requests.post(N8N_WEBHOOK, json={"prompt": prompt}, timeout=120)
+-    if response.status_code == 200:
+-        image_path = os.path.join(IMAGE_FOLDER, "background.png")
+-        with open(image_path, "wb") as f:
+-            f.write(response.content)
+-        print(f"Image saved to {image_path}")
+-    else:
+-        raise Exception(f"Failed: {response.text}")
++    response = requests.post(N8N_WEBHOOK, json={"prompt": prompt}, timeout=180)
++    body = response.content
++    is_image = body[:8] == b"\x89PNG\r\n\x1a\n" or body[:3] == b"\xff\xd8\xff"
++    if response.status_code != 200 or not is_image:
++        raise Exception(
++            f"n8n did not return an image (HTTP {response.status_code}, "
++            f"{len(body)} bytes). First bytes: {body[:300]!r}"
++        )
++    image_path = os.path.join(IMAGE_FOLDER, "background.png")
++    with open(image_path, "wb") as f:
++        f.write(body)
++    print(f"Image saved to {image_path} ({len(body)} bytes)")
+ 
+ 
+ def ensure_services():

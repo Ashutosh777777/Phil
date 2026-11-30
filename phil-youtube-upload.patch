@@ -1,0 +1,530 @@
+From 11f0a98b401c79e9b1624c25cc146750f10c6a9d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 25 Oct 2026 08:14:53 +0000
+Subject: [PATCH] Add YouTube scheduled upload, one part per day
+
+- youtube_uploader.py: OAuth sign-in, resumable upload, private + publishAt
+  scheduling, sha1-based duplicate guard (upload_log.jsonl)
+- run_pipeline.py: CLI with topic arg, --time/--tz/--start-date,
+  --upload-only, --skip-upload, --dry-run, --force; clears stale videos
+  before generating and fails loudly if generation fails
+- config.py: DEFAULT_TOPIC, PUBLISH_TIME, PUBLISH_TZ
+- Fix clear_old_images glob (backslash pattern never matched under WSL)
+- Ignore token.json, client_secret.json, upload_log.jsonl; document in README
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FdoK6Qoa5mNp9AwBa8JopW
+---
+ .gitignore          |   3 +
+ README.md           |  63 ++++++++++++++-
+ config.py           |   5 ++
+ requirements.txt    |   4 +-
+ run_pipeline.py     | 193 ++++++++++++++++++++++++++++++++++++++++++--
+ youtube_uploader.py | 150 ++++++++++++++++++++++++++++++++++
+ 6 files changed, 405 insertions(+), 13 deletions(-)
+ create mode 100644 youtube_uploader.py
+
+diff --git a/.gitignore b/.gitignore
+index fda3d3e..e1f5ac9 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -3,3 +3,6 @@
+ *.mp3
+ *.json
+ *.pdf
++token.json
++client_secret.json
++upload_log.jsonl
+diff --git a/README.md b/README.md
+index dc0b453..d57edf1 100644
+--- a/README.md
++++ b/README.md
+@@ -159,7 +159,7 @@ The more texts you ingest per philosopher, the richer and more grounded the deba
+ 
+ ```bash
+ cd phil
+-python3 run_pipeline.py
++python3 run_pipeline.py "The nature of existence"
+ ```
+ 
+ That's it. The pipeline:
+@@ -171,13 +171,68 @@ That's it. The pipeline:
+ 6. Aligns captions word-by-word with Whisper
+ 7. Renders frames and composes videos via ffmpeg
+ 8. Outputs `multipart_output/debate_part1.mp4`, `part2.mp4`, `part3.mp4`
++9. Uploads each part to YouTube as private and schedules it to go public, one part per day
+ 
+-To change the topic, edit `run_pipeline.py`:
++The topic is the first argument. If you leave it out, `DEFAULT_TOPIC` from `config.py` is used.
+ 
+-```python
+-topic = "The nature of existence"
++---
++
++## YouTube upload and scheduling
++
++### One-time setup
++
++1. In Google Cloud Console, create a project and enable **YouTube Data API v3**.
++2. Create an OAuth client of type **Desktop app**, download it, and save it as `client_secret.json` in the repo root.
++3. On the OAuth consent screen, set the publishing status to **In production** (in "Testing" mode the login expires after 7 days).
++4. `pip install -r requirements.txt`
++5. Run the sign-in once and open the printed URL in a browser:
++
++```bash
++python3 youtube_uploader.py --auth
+ ```
+ 
++This saves `token.json`, which refreshes itself from then on. `client_secret.json`, `token.json` and `upload_log.jsonl` are git-ignored.
++
++### Run it manually, when you want a new set of videos
++
++```bash
++python3 run_pipeline.py "The burden of freedom"
++```
++
++Part 1 goes public at the next occurrence of the daily publish time, Part 2 the day after, Part 3 the day after that.
++
++### Choosing the publish time
++
++Default is `18:00` in `Asia/Kolkata`. Change it for one run:
++
++```bash
++python3 run_pipeline.py "topic" --time 07:30                       # 7:30 AM daily
++python3 run_pipeline.py "topic" --time 19:00 --start-date 2026-11-02   # Part 1 on 2 Nov
++python3 run_pipeline.py "topic" --time 18:00 --tz America/New_York
++```
++
++Or change the default permanently by adding to `.env`:
++
++```
++PUBLISH_TIME=20:00
++PUBLISH_TZ=Asia/Kolkata
++```
++
++`--time` is 24-hour `HH:MM`. YouTube needs the first publish time to be at least ~20 minutes away, so a time that has already passed today rolls to tomorrow.
++
++### Other modes
++
++```bash
++python3 run_pipeline.py "topic" --skip-upload     # generate videos only
++python3 run_pipeline.py --upload-only             # upload what is already in multipart_output/
++python3 run_pipeline.py --upload-only --dry-run   # print the schedule, upload nothing
++python3 run_pipeline.py --upload-only --force     # re-upload even if already uploaded
++```
++
++Uploads are tracked by file hash in `upload_log.jsonl`, so re-running `--upload-only` will not create duplicates.
++
++To reschedule or cancel an upload, edit it in YouTube Studio. Scheduled videos stay private until their publish time.
++
+ ---
+ 
+ ## How it works
+diff --git a/config.py b/config.py
+index e93f2ae..ec4a4e1 100644
+--- a/config.py
++++ b/config.py
+@@ -11,6 +11,11 @@ EMBEDDING_DIM = 384
+ 
+ QDRANT_URL = "http://localhost:6333"
+ 
++# YouTube scheduling (override in .env or with --time / --tz on the command line)
++DEFAULT_TOPIC = "The nature of existence"
++PUBLISH_TIME = os.getenv("PUBLISH_TIME", "18:00")        # 24h HH:MM
++PUBLISH_TZ = os.getenv("PUBLISH_TZ", "Asia/Kolkata")     # IANA timezone name
++
+ AUTHORS = {
+     "kafka": {
+         "pdf_dir": "data/author_a",
+diff --git a/requirements.txt b/requirements.txt
+index 7bb54cb..65c5652 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -4,4 +4,6 @@ langchain-openai
+ qdrant-client
+ openai
+ python-dotenv
+-tqdm
+\ No newline at end of file
++tqdm
++google-api-python-client
++google-auth-oauthlib
+diff --git a/run_pipeline.py b/run_pipeline.py
+index 29a99eb..01e43ac 100644
+--- a/run_pipeline.py
++++ b/run_pipeline.py
+@@ -1,17 +1,54 @@
+-import requests
+-import time
++"""
++Phil entry point.
++
++Generate a new set of debate videos and schedule them on YouTube, one part per day:
++
++    python3 run_pipeline.py "The nature of existence"
++    python3 run_pipeline.py "The burden of freedom" --time 19:30
++    python3 run_pipeline.py "Is suffering necessary?" --start-date 2026-11-02 --time 18:00
++
++Other modes:
++
++    python3 run_pipeline.py "topic" --skip-upload     # generate only
++    python3 run_pipeline.py --upload-only             # upload videos already in multipart_output/
++    python3 run_pipeline.py --upload-only --dry-run   # show the schedule, upload nothing
++
++The daily publish time defaults to PUBLISH_TIME / PUBLISH_TZ (see config.py or .env)
++and can be overridden per run with --time. Part N goes public N-1 days after Part 1.
++"""
++
++import argparse
+ import glob
++import json
+ import os
++import re
+ import subprocess
++import sys
++from datetime import datetime, timedelta
++from pathlib import Path
++from zoneinfo import ZoneInfo
++
++import requests
++
++from config import DEFAULT_TOPIC, PUBLISH_TIME, PUBLISH_TZ
+ 
+ IMAGE_FOLDER = "/mnt/d/AI_Projects/GH/Phil/assets"
+ N8N_WEBHOOK = "http://localhost:5678/webhook/a3267b49-21b4-47a2-8bfd-c27cbf7a528e"
++OUTPUT_DIR = Path("multipart_output")
++SCRIPT_PATH = Path("output_script.json")
++
++# YouTube rejects a publish time that is too close to now.
++MIN_LEAD = timedelta(minutes=20)
++
++
++# ── Image + video generation ──────────────────────────────────────────────────
+ 
+ def clear_old_images():
+-    for f in glob.glob(f"{IMAGE_FOLDER}\\*.png") + glob.glob(f"{IMAGE_FOLDER}\\*.jpg"):
++    for f in glob.glob(os.path.join(IMAGE_FOLDER, "*.png")) + glob.glob(os.path.join(IMAGE_FOLDER, "*.jpg")):
+         os.remove(f)
+         print(f"Deleted old image: {f}")
+ 
++
+ def generate_image():
+     print("Generating new background image...")
+     response = requests.post(N8N_WEBHOOK, timeout=120)
+@@ -23,11 +60,151 @@ def generate_image():
+     else:
+         raise Exception(f"Failed: {response.text}")
+ 
++
++def ensure_services():
++    """Best-effort start of the n8n and Qdrant containers."""
++    try:
++        subprocess.run(["docker", "start", "n8n", "qdrant"],
++                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++    except FileNotFoundError:
++        pass  # docker not on PATH; assume the services are already running
++
++
++def video_parts():
++    """Part videos in numeric order (part2 before part10)."""
++    def part_no(p):
++        m = re.search(r"(\d+)", p.stem)
++        return int(m.group(1)) if m else 0
++    return sorted(OUTPUT_DIR.glob("debate_part*.mp4"), key=part_no)
++
++
+ def run_video_pipeline(topic):
+-    subprocess.run(["python3", "multipart_pipeline.py", topic])
++    # Remove last run's videos so a failed run can never leave stale ones to upload.
++    for old in video_parts():
++        old.unlink()
++    subprocess.run([sys.executable, "multipart_pipeline.py", topic], check=True)
++    if not video_parts():
++        raise RuntimeError("Video pipeline finished but produced no videos")
++
++
++# ── Scheduling + upload ───────────────────────────────────────────────────────
++
++def parse_hhmm(value):
++    try:
++        hour, minute = (int(x) for x in value.split(":"))
++        if not (0 <= hour <= 23 and 0 <= minute <= 59):
++            raise ValueError
++        return hour, minute
++    except ValueError:
++        raise SystemExit(f"Invalid time '{value}'. Use 24-hour HH:MM, e.g. 18:00 or 07:30")
++
++
++def build_schedule(count, hhmm, tz_name, start_date=None):
++    """Publish datetimes for `count` parts: one per day at HH:MM in tz_name."""
++    tz = ZoneInfo(tz_name)
++    hour, minute = parse_hhmm(hhmm)
++    now = datetime.now(tz)
++
++    if start_date:
++        first = datetime.strptime(start_date, "%Y-%m-%d").replace(
++            hour=hour, minute=minute, tzinfo=tz)
++        if first < now + MIN_LEAD:
++            raise SystemExit(
++                f"{first:%Y-%m-%d %H:%M %Z} is in the past or less than "
++                f"{int(MIN_LEAD.total_seconds() // 60)} minutes away. Pick a later start."
++            )
++    else:
++        first = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
++        if first < now + MIN_LEAD:
++            first += timedelta(days=1)
++
++    return [first + timedelta(days=i) for i in range(count)]
++
++
++def read_script_meta(topic_override=None):
++    topic, author_a, author_b = topic_override, "kafka", "nietzsche"
++    if SCRIPT_PATH.exists():
++        data = json.loads(SCRIPT_PATH.read_text())
++        topic = topic_override or data.get("topic")
++        author_a = data.get("author_a", author_a)
++        author_b = data.get("author_b", author_b)
++    if not topic:
++        raise SystemExit("No topic found. Pass one, e.g. --upload-only --topic \"...\"")
++    return topic, author_a.title(), author_b.title()
++
++
++def upload_all(topic, hhmm, tz_name, start_date=None, dry_run=False, force=False):
++    parts = video_parts()
++    if not parts:
++        raise SystemExit(f"No debate_part*.mp4 files in {OUTPUT_DIR}/ to upload")
++
++    topic, a, b = read_script_meta(topic)
++    schedule = build_schedule(len(parts), hhmm, tz_name, start_date)
++
++    print(f"\nTopic: {topic}")
++    print("Publish schedule:")
++    for p, when in zip(parts, schedule):
++        print(f"  {p.name}  ->  {when:%a %d %b %Y, %H:%M %Z}")
++
++    if dry_run:
++        print("\nDry run: nothing uploaded.")
++        return
++
++    from youtube_uploader import upload_video
++
++    n = len(parts)
++    for i, (p, when) in enumerate(zip(parts, schedule), start=1):
++        title = f"{a} vs {b}: {topic} (Part {i}/{n})"
++        description = (
++            f"Part {i} of {n}. An AI-generated debate between {a} and {b} on "
++            f"\"{topic}\", grounded in their actual writings."
++        )
++        video_id = upload_video(
++            str(p), title, description, publish_at=when,
++            tags=["philosophy", a.lower(), b.lower(), "debate", "AI"], force=force,
++        )
++        print(f"Part {i}/{n} scheduled for {when:%d %b %H:%M %Z}: https://youtu.be/{video_id}")
++
++
++# ── CLI ───────────────────────────────────────────────────────────────────────
++
++def main():
++    ap = argparse.ArgumentParser(description="Generate Phil debate videos and schedule them on YouTube")
++    ap.add_argument("topic", nargs="?", default=None,
++                    help=f"Debate topic (default when generating: \"{DEFAULT_TOPIC}\")")
++    ap.add_argument("--time", default=PUBLISH_TIME, metavar="HH:MM",
++                    help=f"Daily publish time, 24h (default {PUBLISH_TIME})")
++    ap.add_argument("--tz", default=PUBLISH_TZ,
++                    help=f"Timezone for --time (default {PUBLISH_TZ})")
++    ap.add_argument("--start-date", metavar="YYYY-MM-DD",
++                    help="Date Part 1 goes public (default: next occurrence of --time)")
++    ap.add_argument("--upload-only", action="store_true",
++                    help="Skip generation; upload the videos already in multipart_output/")
++    ap.add_argument("--skip-upload", action="store_true",
++                    help="Generate videos but do not upload")
++    ap.add_argument("--dry-run", action="store_true",
++                    help="Print the publish schedule without uploading")
++    ap.add_argument("--force", action="store_true",
++                    help="Upload even if this exact file was uploaded before")
++    args = ap.parse_args()
++
++    if args.upload_only and args.skip_upload:
++        ap.error("--upload-only and --skip-upload cancel each other out")
++
++    parse_hhmm(args.time)  # fail fast on a bad time, before any slow work
++
++    topic = args.topic
++    if not args.upload_only:
++        topic = topic or DEFAULT_TOPIC
++        ensure_services()
++        clear_old_images()
++        generate_image()
++        run_video_pipeline(topic)
++
++    if not args.skip_upload:
++        upload_all(topic, args.time, args.tz, args.start_date,
++                   dry_run=args.dry_run, force=args.force)
++
+ 
+ if __name__ == "__main__":
+-    topic = "The nature of existence"
+-    clear_old_images()
+-    generate_image()
+-    run_video_pipeline(topic)
+\ No newline at end of file
++    main()
+diff --git a/youtube_uploader.py b/youtube_uploader.py
+new file mode 100644
+index 0000000..29e0d62
+--- /dev/null
++++ b/youtube_uploader.py
+@@ -0,0 +1,150 @@
++"""
++YouTube upload + scheduling for Phil.
++
++First run (interactive, once):
++    python3 youtube_uploader.py --auth
++This opens a browser sign-in and saves token.json. After that, uploads run
++unattended and the token refreshes itself.
++
++Videos are uploaded as private with a `publishAt` time; YouTube itself flips
++them to public at that moment, so your PC does not need to be on then.
++"""
++
++import argparse
++import hashlib
++import json
++import os
++from datetime import datetime, timezone
++from pathlib import Path
++
++SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
++CLIENT_SECRET_FILE = "client_secret.json"
++TOKEN_FILE = "token.json"
++UPLOAD_LOG = "upload_log.jsonl"
++
++
++def get_service():
++    # Imported here so the rest of the pipeline works without the Google libs installed.
++    from google.auth.transport.requests import Request
++    from google.oauth2.credentials import Credentials
++    from google_auth_oauthlib.flow import InstalledAppFlow
++    from googleapiclient.discovery import build
++
++    creds = None
++    if os.path.exists(TOKEN_FILE):
++        creds = Credentials.from_authorized_user_file(TOKEN_FILE, SCOPES)
++
++    if not creds or not creds.valid:
++        if creds and creds.expired and creds.refresh_token:
++            creds.refresh(Request())
++        else:
++            if not os.path.exists(CLIENT_SECRET_FILE):
++                raise FileNotFoundError(
++                    f"{CLIENT_SECRET_FILE} not found. Create a Desktop-app OAuth client "
++                    "in Google Cloud Console and save it here."
++                )
++            flow = InstalledAppFlow.from_client_secrets_file(CLIENT_SECRET_FILE, SCOPES)
++            # In WSL the browser may not open automatically; the URL is printed.
++            creds = flow.run_local_server(port=0, open_browser=False)
++        Path(TOKEN_FILE).write_text(creds.to_json())
++
++    return build("youtube", "v3", credentials=creds)
++
++
++def file_fingerprint(path):
++    """Hash of the file contents, used to avoid uploading the same video twice."""
++    h = hashlib.sha1()
++    with open(path, "rb") as f:
++        for chunk in iter(lambda: f.read(1024 * 1024), b""):
++            h.update(chunk)
++    return h.hexdigest()
++
++
++def already_uploaded(fingerprint):
++    if not os.path.exists(UPLOAD_LOG):
++        return None
++    with open(UPLOAD_LOG) as f:
++        for line in f:
++            line = line.strip()
++            if not line:
++                continue
++            entry = json.loads(line)
++            if entry.get("sha1") == fingerprint:
++                return entry
++    return None
++
++
++def log_upload(path, fingerprint, video_id, title, publish_at):
++    entry = {
++        "file": str(path),
++        "sha1": fingerprint,
++        "video_id": video_id,
++        "title": title,
++        "publish_at": publish_at.isoformat() if publish_at else None,
++        "uploaded_at": datetime.now(timezone.utc).isoformat(),
++    }
++    with open(UPLOAD_LOG, "a") as f:
++        f.write(json.dumps(entry) + "\n")
++
++
++def upload_video(path, title, description, publish_at=None, tags=None, force=False):
++    """
++    Upload one video. If `publish_at` (timezone-aware datetime) is given the
++    video is uploaded private and goes public at that time.
++    Returns the YouTube video id, or the existing id if this exact file was
++    already uploaded (unless force=True).
++    """
++    from googleapiclient.http import MediaFileUpload
++
++    fingerprint = file_fingerprint(path)
++    previous = None if force else already_uploaded(fingerprint)
++    if previous:
++        print(f"Skipping {path}: already uploaded as https://youtu.be/{previous['video_id']} "
++              "(use --force to upload again)")
++        return previous["video_id"]
++
++    status = {"selfDeclaredMadeForKids": False}
++    if publish_at is not None:
++        if publish_at.tzinfo is None:
++            raise ValueError("publish_at must be timezone-aware")
++        status["privacyStatus"] = "private"
++        status["publishAt"] = publish_at.astimezone(timezone.utc).strftime(
++            "%Y-%m-%dT%H:%M:%S.000Z"
++        )
++    else:
++        status["privacyStatus"] = "public"
++
++    body = {
++        "snippet": {
++            "title": title[:100],
++            "description": description,
++            "tags": tags or [],
++            "categoryId": "27",  # Education
++        },
++        "status": status,
++    }
++
++    request = get_service().videos().insert(
++        part="snippet,status",
++        body=body,
++        media_body=MediaFileUpload(str(path), chunksize=-1, resumable=True),
++    )
++    response = None
++    while response is None:
++        _, response = request.next_chunk()
++
++    video_id = response["id"]
++    log_upload(path, fingerprint, video_id, title, publish_at)
++    return video_id
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description="YouTube uploader for Phil")
++    parser.add_argument("--auth", action="store_true",
++                        help="Run the one-time sign-in and save token.json")
++    args = parser.parse_args()
++    if args.auth:
++        get_service()
++        print(f"Signed in. Credentials saved to {TOKEN_FILE}")
++    else:
++        parser.print_help()
+-- 
+2.43.0
+

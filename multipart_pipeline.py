@@ -603,7 +603,7 @@ def start_rag_server():
     atexit.register(stop_rag_server)
 
     # Wait up to 30 seconds for the server to become ready
-    for attempt in range(30):
+    for attempt in range(120):
         time.sleep(1)
         try:
             resp = requests.get("http://localhost:8000/health", timeout=2)
@@ -612,12 +612,12 @@ def start_rag_server():
                 return _server_process
         except Exception:
             pass
-        print(f"  Waiting for server... ({attempt + 1}/30)", end="\r")
+        print(f"  Waiting for server... ({attempt + 1}/120)", end="\r")
 
     # If we get here the server never came up
     stop_rag_server()
     raise RuntimeError(
-        "RAG service failed to start within 30 seconds. "
+        "RAG service failed to start within 120 seconds. "
         "Check that uvicorn and all dependencies are installed."
     )
 

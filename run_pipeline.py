@@ -67,7 +67,15 @@ def generate_image():
         "moody lighting, dark academic study background, oil painting style, "
         "highly detailed, expressive faces"
     )
-    response = requests.post(N8N_WEBHOOK, json={"prompt": prompt}, timeout=180)
+    from config import VIDEO_FORMAT, IMAGE_SIZE
+    if VIDEO_FORMAT == "vertical":
+        prompt += ", vertical portrait composition, both figures fully visible, tall frame"
+    width, height = IMAGE_SIZE
+    response = requests.post(
+        N8N_WEBHOOK,
+        json={"prompt": prompt, "width": width, "height": height},
+        timeout=180,
+    )
     body = response.content
     is_image = body[:8] == b"\x89PNG\r\n\x1a\n" or body[:3] == b"\xff\xd8\xff"
     if response.status_code != 200 or not is_image:

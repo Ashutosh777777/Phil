@@ -1,0 +1,45 @@
+diff --git a/run_pipeline.py b/run_pipeline.py
+index 6c24315..320256e 100644
+--- a/run_pipeline.py
++++ b/run_pipeline.py
+@@ -22,6 +22,7 @@ import glob
+ import json
+ import os
+ import re
++import shutil
+ import subprocess
+ import sys
+ from datetime import datetime, timedelta
+@@ -44,9 +45,17 @@ MIN_LEAD = timedelta(minutes=20)
+ # ── Image + video generation ──────────────────────────────────────────────────
+ 
+ def clear_old_images():
++    """Move old backgrounds to assets/archive/ instead of deleting them."""
++    archive = os.path.join(IMAGE_FOLDER, "archive")
++    os.makedirs(archive, exist_ok=True)
++    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+     for f in glob.glob(os.path.join(IMAGE_FOLDER, "*.png")) + glob.glob(os.path.join(IMAGE_FOLDER, "*.jpg")):
+-        os.remove(f)
+-        print(f"Deleted old image: {f}")
++        if os.path.getsize(f) == 0:
++            os.remove(f)  # empty leftovers from failed runs are worthless
++            continue
++        dest = os.path.join(archive, f"{stamp}_{os.path.basename(f)}")
++        shutil.move(f, dest)
++        print(f"Archived old image: {dest}")
+ 
+ 
+ def generate_image():
+@@ -61,6 +70,12 @@ def generate_image():
+     body = response.content
+     is_image = body[:8] == b"\x89PNG\r\n\x1a\n" or body[:3] == b"\xff\xd8\xff"
+     if response.status_code != 200 or not is_image:
++        archived = sorted(glob.glob(os.path.join(IMAGE_FOLDER, "archive", "*")), key=os.path.getmtime)
++        if archived:
++            shutil.copy(archived[-1], os.path.join(IMAGE_FOLDER, "background.png"))
++            print(f"WARNING: n8n returned no image (HTTP {response.status_code}); "
++                  f"reusing {archived[-1]}")
++            return
+         raise Exception(
+             f"n8n did not return an image (HTTP {response.status_code}, "
+             f"{len(body)} bytes). First bytes: {body[:300]!r}"
