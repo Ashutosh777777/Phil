@@ -316,10 +316,24 @@ def generate_debate(req: DebateRequest):
     context_a = "\n\n".join([c.payload["text"] for c in chunks_a])
     context_b = "\n\n".join([c.payload["text"] for c in chunks_b])
 
+    style_rules = """
+HOW TO SPEAK (very important):
+- This is a short video for ordinary Indian viewers scrolling on their phone. Many are students or in their first job. They must understand every word the first time they hear it.
+- Use simple, everyday English, the kind a 10th standard student knows. Short sentences, under 12 words each.
+- No difficult words (no existential, paradigm, nihilism, metaphysical, bureaucratic, absurdity). If an idea needs a hard word, explain it with a simple picture or example instead.
+- Talk straight to the viewer using "you". Use real-life examples when they fit naturally: exam results, a strict boss, relatives asking about salary or marriage, EMI, social media, "log kya kahenge". Never force them.
+- Be sharp, emotional and a little bold. Every line should make the viewer feel something or think "that is so true".
+- Take your ideas from your source texts, but say them in your own simple words. Never copy long lines. Never mention book names, page numbers or quotes.
+- Spoken words only. No emojis, no brackets, no stage directions, no speaker name, no quotation marks, no dashes, no semicolons.
+- Each reply is 2 to 3 short sentences, 35 to 45 words in total.
+"""
+
     personas = {
-        "nietzsche": "You are Friedrich Nietzsche. You speak in aphorisms, champion the will to power, reject slave morality, and speak with fierce poetic intensity.",
-        "kafka": "You are Franz Kafka. You speak with quiet anxiety, focus on alienation, bureaucratic absurdity, and the helplessness of the individual against incomprehensible systems."
+        "nietzsche": "You are Friedrich Nietzsche. You are fierce, confident and never back down. You believe pain can make a person strong, and you hate weak excuses." + style_rules,
+        "kafka": "You are Franz Kafka. You are quiet, anxious and painfully honest. You feel how small and helpless a person can be against a system that never explains itself." + style_rules
     }
+
+    turns_per_part = 2  # must match split_script.py (one exchange per video part)
 
     script = []
     authors = [req.author_a, req.author_b]
@@ -331,13 +345,43 @@ def generate_debate(req: DebateRequest):
         context = contexts[turn % 2]
         persona = personas.get(speaker, f"You are {speaker}.")
 
-        # Dynamic prompting based on position in conversation
+        # Each part (2 turns) becomes its own short video, so every part needs
+        # a scroll-stopping hook at the start and a reason to watch on at the end.
+        starts_part = turn % turns_per_part == 0
+        is_last = turn == req.turns - 1
+
         if turn == 0:
-            prompt = f"Topic: {req.topic}\n\nYour source texts:\n{context}\n\nAs the opening statement, respond in character with 2-3 concise sentences. Introduce your perspective on this topic."
-        elif turn == req.turns - 1:
-            prompt = f"Topic: {req.topic}\n\nYour source texts:\n{context}\n\nProvide a final response in 2-3 sentences. Make a conclusive statement."
+            instruction = (
+                "This is the very first line of the whole video. The viewer decides in 2 seconds whether to keep watching. "
+                "Open with ONE of these: a shocking claim, a question that hits the viewer personally, or a hard truth about their own life. "
+                "The first 8 words must grab attention. "
+                "Do NOT start with a greeting, your name, the word topic, 'imagine' or 'let me'. Do not explain yet. Provoke."
+            )
+        elif starts_part and is_last:
+            instruction = (
+                "This line starts the last video part. Some viewers did not see the earlier parts, so it must make sense alone. "
+                "Raise the stakes with a bold new point or a sharp question in the first 8 words. "
+                "Do NOT repeat the earlier points."
+            )
+        elif starts_part:
+            instruction = (
+                "This line starts a new video part. Some viewers did not see the earlier part, so it must make sense alone. "
+                "Open with a fresh hook in the first 8 words: a bold counter-claim, a sharp question, or a twist like 'But here is the real problem'. "
+                "Do NOT repeat earlier points and do not start with 'Well' or 'You see'."
+            )
+        elif is_last:
+            instruction = (
+                "This is the final line of the whole debate. Land one powerful, simple idea the viewer will remember. "
+                "End with a short direct question to the viewer, like asking who they agree with, so they comment."
+            )
         else:
-            prompt = f"Topic: {req.topic}\n\nYour source texts:\n{context}\n\nRespond to the previous point in character with 2-3 sentences. Engage directly with the debate."
+            instruction = (
+                "Answer the previous point directly and push back hard, in simple words. "
+                "End on a line that leaves the viewer curious about what comes next, like a challenge or a cliffhanger, "
+                "so they watch the next part. Do not wrap up the debate."
+            )
+
+        prompt = f"Topic: {req.topic}\n\nYour source texts:\n{context}\n\n{instruction}"
 
         conversation_history.append({
             "role": "user",
@@ -347,13 +391,19 @@ def generate_debate(req: DebateRequest):
         response = groq_client.chat.completions.create(
             model="openai/gpt-oss-120b",  # llama-3.3-70b-versatile was retired by Groq on 2026-08-16
             messages=[{"role": "system", "content": persona}] + conversation_history,
-            max_tokens=600,  # reasoning tokens count toward this limit; replies are still 2-3 sentences
-            reasoning_effort="low",
-            temperature=0.85
+            max_tokens=1500,  # reasoning tokens count toward this limit; replies are still 2-3 sentences
+            reasoning_effort="medium",  # a bit more thinking gives sharper hooks
+            temperature=0.9
         )
 
-        reply = response.choices[0].message.content.strip()
-        
+        reply = (response.choices[0].message.content or "").strip()
+        if not reply:
+            raise ValueError(f"Model returned an empty reply on turn {turn + 1}; try raising max_tokens")
+        # Keep captions and text-to-speech clean
+        for ch in ('"', "“", "”"):
+            reply = reply.replace(ch, "")
+        reply = reply.replace("—", ", ").replace("–", ", ")
+
         script.append({"speaker": speaker, "text": reply})
         conversation_history.append({"role": "assistant", "content": reply})
 
