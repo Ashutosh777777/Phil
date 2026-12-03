@@ -388,17 +388,26 @@ HOW TO SPEAK (very important):
             "content": prompt
         })
 
-        response = groq_client.chat.completions.create(
-            model="openai/gpt-oss-120b",  # llama-3.3-70b-versatile was retired by Groq on 2026-08-16
-            messages=[{"role": "system", "content": persona}] + conversation_history,
-            max_tokens=1500,  # reasoning tokens count toward this limit; replies are still 2-3 sentences
-            reasoning_effort="medium",  # a bit more thinking gives sharper hooks
-            temperature=0.9
-        )
-
-        reply = (response.choices[0].message.content or "").strip()
+        # gpt-oss spends part of max_tokens on hidden reasoning. If that eats the whole
+        # budget the visible reply comes back empty, so retry with more room and less thinking.
+        reply = ""
+        finish_reason = None
+        for effort, budget in (("medium", 2500), ("low", 4000), ("low", 6000)):
+            response = groq_client.chat.completions.create(
+                model="openai/gpt-oss-120b",  # llama-3.3-70b-versatile was retired by Groq on 2026-08-16
+                messages=[{"role": "system", "content": persona}] + conversation_history,
+                max_tokens=budget,
+                reasoning_effort=effort,
+                temperature=0.9
+            )
+            choice = response.choices[0]
+            finish_reason = choice.finish_reason
+            reply = (choice.message.content or "").strip()
+            if reply:
+                break
+            print(f"Turn {turn + 1}: empty reply (finish_reason={finish_reason}, effort={effort}, max_tokens={budget}); retrying")
         if not reply:
-            raise ValueError(f"Model returned an empty reply on turn {turn + 1}; try raising max_tokens")
+            raise ValueError(f"Model returned an empty reply on turn {turn + 1} after 3 tries (finish_reason={finish_reason})")
         # Keep captions and text-to-speech clean
         for ch in ('"', "“", "”"):
             reply = reply.replace(ch, "")
